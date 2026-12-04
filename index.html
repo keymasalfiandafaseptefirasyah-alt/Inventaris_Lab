@@ -2214,7 +2214,7 @@
       }
     };
 
-    let isLocalCloudWrite = false;
+    const pendingCloudWrites = {};
 
     function normalizeArray(raw, fallback = []) {
       if (raw === undefined || raw === null) return fallback;
@@ -2232,18 +2232,32 @@
       }
     }
 
+    function sanitizeForCloud(data) {
+      try {
+        return JSON.parse(JSON.stringify(data));
+      } catch (e) {
+        return data;
+      }
+    }
+
     function saveState(key, data) {
       try {
-        const cleanData = Array.isArray(data) ? normalizeArray(data, []) : data;
+        const cleanData = sanitizeForCloud(Array.isArray(data) ? normalizeArray(data, []) : data);
         localStorage.setItem(key, JSON.stringify(cleanData));
         broadcastRealtimeSync(key);
         flashRealtimeSyncBadge();
 
         if (cloudDb && key !== STORAGE_KEYS.SESSION) {
-          isLocalCloudWrite = true;
-          cloudDb.ref('simlab/' + key).set(cleanData).finally(() => {
-            setTimeout(() => { isLocalCloudWrite = false; }, 650);
-          });
+          pendingCloudWrites[key] = (pendingCloudWrites[key] || 0) + 1;
+          cloudDb.ref('simlab/' + key).set(cleanData)
+            .catch((err) => {
+              console.warn(`Gagal sinkronisasi cloud (${key}):`, err);
+            })
+            .finally(() => {
+              setTimeout(() => {
+                pendingCloudWrites[key] = Math.max(0, (pendingCloudWrites[key] || 1) - 1);
+              }, 800);
+            });
         }
       } catch (e) {
         console.warn('Gagal menyimpan data:', e);
@@ -2258,39 +2272,42 @@
     function initRealtimeSync() {
       if (cloudDb) {
         try {
-          cloudDb.ref('simlab').on('value', (snapshot) => {
-            const cloudData = snapshot.val();
+          const syncKeys = [
+            STORAGE_KEYS.USERS,
+            STORAGE_KEYS.INVENTORY,
+            STORAGE_KEYS.LOANS,
+            STORAGE_KEYS.MAINTENANCE,
+            STORAGE_KEYS.REPORT_HISTORY,
+            STORAGE_KEYS.ACTIVITIES
+          ];
 
-            if (!cloudData) {
-              cloudDb.ref('simlab').set({
+          cloudDb.ref('simlab').once('value').then((snapshot) => {
+            if (!snapshot.exists()) {
+              cloudDb.ref('simlab').set(sanitizeForCloud({
                 [STORAGE_KEYS.USERS]: normalizeArray(state.users, DEFAULT_USERS),
                 [STORAGE_KEYS.INVENTORY]: normalizeArray(state.inventory, []),
                 [STORAGE_KEYS.LOANS]: normalizeArray(state.loans, []),
                 [STORAGE_KEYS.MAINTENANCE]: normalizeArray(state.maintenance, []),
                 [STORAGE_KEYS.REPORT_HISTORY]: normalizeArray(state.reportHistory, []),
                 [STORAGE_KEYS.ACTIVITIES]: normalizeArray(state.activities, [])
-              });
-              return;
+              }));
             }
+          }).catch((err) => {
+            console.warn('Firebase initial check error:', err);
+          });
 
-            const syncKeys = [
-              STORAGE_KEYS.USERS,
-              STORAGE_KEYS.INVENTORY,
-              STORAGE_KEYS.LOANS,
-              STORAGE_KEYS.MAINTENANCE,
-              STORAGE_KEYS.REPORT_HISTORY,
-              STORAGE_KEYS.ACTIVITIES
-            ];
+          syncKeys.forEach((k) => {
+            cloudDb.ref('simlab/' + k).on('value', (snapshot) => {
+              if (!snapshot.exists()) return;
+              if ((pendingCloudWrites[k] || 0) > 0) return;
 
-            syncKeys.forEach((k) => {
               const fallback = (k === STORAGE_KEYS.USERS ? DEFAULT_USERS : []);
-              const val = normalizeArray(cloudData[k], fallback);
+              const val = normalizeArray(snapshot.val(), fallback);
               localStorage.setItem(k, JSON.stringify(val));
+              handleIncomingRealtimeSync(k, false);
+            }, (err) => {
+              console.warn(`Firebase listener error (${k}):`, err);
             });
-
-            handleIncomingRealtimeSync('ALL', isLocalCloudWrite);
-          }, (err) => {
-            console.warn('Firebase listener error:', err);
           });
         } catch (e) {
           console.warn('Firebase sync gagal dimulai:', e);
@@ -2302,7 +2319,7 @@
           state.syncChannel = new BroadcastChannel('simlab_smks_pacet_realtime');
           state.syncChannel.onmessage = (event) => {
             if (event && event.data && event.data.type === 'DATA_UPDATED') {
-              handleIncomingRealtimeSync(event.data.key);
+              handleIncomingRealtimeSync(event.data.key, true);
             }
           };
         } catch (e) {
@@ -2314,7 +2331,7 @@
         if (!e.key) return;
         const trackedKeys = Object.values(STORAGE_KEYS);
         if (trackedKeys.includes(e.key)) {
-          handleIncomingRealtimeSync(e.key);
+          handleIncomingRealtimeSync(e.key, true);
         }
       });
 
@@ -4629,6 +4646,7 @@
                 ...state.inventory[idx],
                 code, name, category, spec, qty, minQty, unit, condition, location, dateAdded, notes
               };
+              saveState(STORAGE_KEYS.INVENTORY, state.inventory);
               logActivity(`Memperbarui aset: ${name} (${code} • ${condition})`, 'Edit Aset');
               showToast(`Data aset "${name}" berhasil diperbarui.`, 'success');
             }
@@ -4642,11 +4660,27 @@
               code, name, category, spec, qty, minQty, unit, condition, location, dateAdded, notes
             };
             state.inventory.unshift(newItem);
+            state.invPage = 1;
+
+            // Pastikan filter aktif tidak menyembunyikan barang yang baru ditambahkan
+            const searchEl = document.getElementById('inv-search');
+            const catEl = document.getElementById('inv-filter-category');
+            const condEl = document.getElementById('inv-filter-condition');
+            const lowEl = document.getElementById('inv-filter-lowstock');
+            const fromEl = document.getElementById('inv-date-from');
+            const toEl = document.getElementById('inv-date-to');
+            if (searchEl && searchEl.value) searchEl.value = '';
+            if (catEl && catEl.value && catEl.value !== category) catEl.value = '';
+            if (condEl && condEl.value && condEl.value !== condition) condEl.value = '';
+            if (lowEl && lowEl.checked && !isItemLowStock(newItem)) lowEl.checked = false;
+            if (fromEl && fromEl.value && dateAdded < fromEl.value) fromEl.value = '';
+            if (toEl && toEl.value && dateAdded > toEl.value) toEl.value = '';
+
+            saveState(STORAGE_KEYS.INVENTORY, state.inventory);
             logActivity(`Menambahkan aset baru: ${name} (${code} • ${qty} ${unit})`, 'Inventaris');
             showToast(`Barang "${name}" berhasil ditambahkan ke inventaris.`, 'success');
           }
 
-          saveState(STORAGE_KEYS.INVENTORY, state.inventory);
           updateSidebarBadges();
           closeAllModals();
           if (state.currentView === 'inventory') renderInventoryView();
