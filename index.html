@@ -1867,8 +1867,8 @@
       projectId: "apk-inventaris",
       storageBucket: "apk-inventaris.firebasestorage.app",
       messagingSenderId: "99246108501",
-      appId: "1:99246108501:web:615df67135301e659889dc",
-      measurementId: "G-86J7S3FKXG"
+      appId: "1:99246108501:web:d3462cd4da35944c9889dc",
+      measurementId: "G-TLJKFWTXQ1"
     };
 
     let cloudDb = null;
@@ -2215,6 +2215,9 @@
     };
 
     const pendingCloudWrites = {};
+    const lastLocalWriteAt = {};
+    const initializedCloudNodes = {};
+    let hasShownPermissionWarning = false;
 
     function normalizeArray(raw, fallback = []) {
       if (raw === undefined || raw === null) return fallback;
@@ -2249,14 +2252,21 @@
 
         if (cloudDb && key !== STORAGE_KEYS.SESSION) {
           pendingCloudWrites[key] = (pendingCloudWrites[key] || 0) + 1;
+          lastLocalWriteAt[key] = Date.now();
+          initializedCloudNodes[key] = true;
+
           cloudDb.ref('simlab/' + key).set(cleanData)
             .catch((err) => {
               console.warn(`Gagal sinkronisasi cloud (${key}):`, err);
+              if (err && err.code === 'PERMISSION_DENIED' && !hasShownPermissionWarning) {
+                hasShownPermissionWarning = true;
+                showToast('Izin tulis Firebase ditolak (PERMISSION_DENIED). Periksa Rules Realtime Database!', 'error');
+              }
             })
             .finally(() => {
               setTimeout(() => {
                 pendingCloudWrites[key] = Math.max(0, (pendingCloudWrites[key] || 1) - 1);
-              }, 800);
+              }, 1200);
             });
         }
       } catch (e) {
@@ -2272,41 +2282,81 @@
     function initRealtimeSync() {
       if (cloudDb) {
         try {
-          const syncKeys = [
-            STORAGE_KEYS.USERS,
-            STORAGE_KEYS.INVENTORY,
-            STORAGE_KEYS.LOANS,
-            STORAGE_KEYS.MAINTENANCE,
-            STORAGE_KEYS.REPORT_HISTORY,
-            STORAGE_KEYS.ACTIVITIES
-          ];
-
-          cloudDb.ref('simlab').once('value').then((snapshot) => {
-            if (!snapshot.exists()) {
-              cloudDb.ref('simlab').set(sanitizeForCloud({
-                [STORAGE_KEYS.USERS]: normalizeArray(state.users, DEFAULT_USERS),
-                [STORAGE_KEYS.INVENTORY]: normalizeArray(state.inventory, []),
-                [STORAGE_KEYS.LOANS]: normalizeArray(state.loans, []),
-                [STORAGE_KEYS.MAINTENANCE]: normalizeArray(state.maintenance, []),
-                [STORAGE_KEYS.REPORT_HISTORY]: normalizeArray(state.reportHistory, []),
-                [STORAGE_KEYS.ACTIVITIES]: normalizeArray(state.activities, [])
-              }));
+          cloudDb.ref('.info/connected').on('value', (snap) => {
+            const badge = document.getElementById('realtime-sync-badge');
+            if (!badge) return;
+            const dot = badge.querySelector('span:first-child');
+            const label = badge.querySelector('span:last-child');
+            if (snap.val() === true) {
+              badge.title = 'Terhubung ke Firebase Cloud (Real-Time)';
+              badge.className = 'hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-semibold';
+              if (dot) dot.className = 'w-2 h-2 rounded-full bg-emerald-500 animate-pulse';
+              if (label) label.textContent = 'Real-Time Sync';
+            } else {
+              badge.title = 'Mode Lokal / Menunggu koneksi Firebase Cloud...';
+              badge.className = 'hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-700 text-[11px] font-semibold';
+              if (dot) dot.className = 'w-2 h-2 rounded-full bg-amber-500';
+              if (label) label.textContent = 'Sync Lokal';
             }
-          }).catch((err) => {
-            console.warn('Firebase initial check error:', err);
           });
 
-          syncKeys.forEach((k) => {
-            cloudDb.ref('simlab/' + k).on('value', (snapshot) => {
-              if (!snapshot.exists()) return;
-              if ((pendingCloudWrites[k] || 0) > 0) return;
+          const syncNodes = [
+            { key: STORAGE_KEYS.USERS, getLocal: () => state.users, defaultEmpty: DEFAULT_USERS },
+            { key: STORAGE_KEYS.INVENTORY, getLocal: () => state.inventory, defaultEmpty: [] },
+            { key: STORAGE_KEYS.LOANS, getLocal: () => state.loans, defaultEmpty: [] },
+            { key: STORAGE_KEYS.MAINTENANCE, getLocal: () => state.maintenance, defaultEmpty: [] },
+            { key: STORAGE_KEYS.REPORT_HISTORY, getLocal: () => state.reportHistory, defaultEmpty: [] },
+            { key: STORAGE_KEYS.ACTIVITIES, getLocal: () => state.activities, defaultEmpty: [] }
+          ];
 
-              const fallback = (k === STORAGE_KEYS.USERS ? DEFAULT_USERS : []);
-              const val = normalizeArray(snapshot.val(), fallback);
-              localStorage.setItem(k, JSON.stringify(val));
-              handleIncomingRealtimeSync(k, false);
+          syncNodes.forEach(({ key, getLocal, defaultEmpty }) => {
+            const nodeRef = cloudDb.ref('simlab/' + key);
+
+            // Seed per-node secara mandiri jika node tersebut belum ada di Firebase
+            nodeRef.once('value').then((snapshot) => {
+              if (!snapshot.exists()) {
+                const localPayload = sanitizeForCloud(normalizeArray(getLocal(), defaultEmpty));
+                if (localPayload.length > 0) {
+                  pendingCloudWrites[key] = (pendingCloudWrites[key] || 0) + 1;
+                  lastLocalWriteAt[key] = Date.now();
+                  nodeRef.set(localPayload)
+                    .catch((err) => {
+                      console.warn(`Gagal inisialisasi node cloud (${key}):`, err);
+                    })
+                    .finally(() => {
+                      initializedCloudNodes[key] = true;
+                      setTimeout(() => {
+                        pendingCloudWrites[key] = Math.max(0, (pendingCloudWrites[key] || 1) - 1);
+                      }, 1200);
+                    });
+                } else {
+                  initializedCloudNodes[key] = true;
+                }
+              } else {
+                initializedCloudNodes[key] = true;
+              }
+            }).catch((err) => {
+              console.warn(`Firebase initial check error (${key}):`, err);
+            });
+
+            // Listener real-time per-koleksi
+            nodeRef.on('value', (snapshot) => {
+              if ((pendingCloudWrites[key] || 0) > 0) return;
+              if (Date.now() - (lastLocalWriteAt[key] || 0) < 1500) return;
+
+              if (!snapshot.exists()) {
+                if (!initializedCloudNodes[key]) return;
+                localStorage.setItem(key, JSON.stringify(defaultEmpty));
+                handleIncomingRealtimeSync(key, true);
+                return;
+              }
+
+              initializedCloudNodes[key] = true;
+              const val = normalizeArray(snapshot.val(), defaultEmpty);
+              localStorage.setItem(key, JSON.stringify(val));
+              handleIncomingRealtimeSync(key, true);
             }, (err) => {
-              console.warn(`Firebase listener error (${k}):`, err);
+              console.warn(`Firebase listener error (${key}):`, err);
             });
           });
         } catch (e) {
